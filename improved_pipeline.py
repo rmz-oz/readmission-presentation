@@ -20,7 +20,7 @@ from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from xgboost import XGBClassifier
@@ -43,6 +43,13 @@ def load_data(path="diabetic_data.csv"):
 
 def split_by_stay(df):
     return train_test_split(df, test_size=0.25, random_state=SEED, stratify=df["readmitted_30d"])
+
+
+def split_by_patient(df, test_size=0.25, seed=SEED):
+    """All stays of one patient go to the same side, so no test patient was seen in training."""
+    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+    train, test = next(splitter.split(df, groups=df["patient_nbr"]))
+    return df.iloc[train], df.iloc[test]
 
 
 def paper_features(df):
@@ -102,6 +109,10 @@ def main():
 
     train, test = split_by_stay(df)
     results["R0 paper code, random split"] = evaluate(test, predict_risk(train, test, paper_features))
+
+    train, test = split_by_patient(df)
+    risk_paper = predict_risk(train, test, paper_features)
+    results["R1 paper code, patient split"] = evaluate(test, risk_paper)
 
     print(pd.DataFrame(results).T.round(3).to_string())
 
