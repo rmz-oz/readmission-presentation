@@ -121,6 +121,16 @@ def assign_tiers(risk, high=0.70, medium=0.40):
     return np.where(risk >= high, "High", np.where(risk >= medium, "Medium", "Low"))
 
 
+def choose_cutoffs(train):
+    """Pick the threshold and the tiers on validation patients held out of the training data."""
+    fit, val = split_by_patient(train, test_size=0.2, seed=SEED + 1)
+    risk, y = predict_risk(fit, val, fixed_features), val["readmitted_30d"].to_numpy()
+    candidates = np.unique(np.quantile(risk, np.linspace(0.5, 0.99, 200)).round(4))
+    threshold = max(candidates, key=lambda t: f1_score(y, risk >= t))
+    high, medium = np.quantile(risk, [0.90, 0.70])  # top 10 % High, next 20 % Medium
+    return float(threshold), float(high), float(medium)
+
+
 def explain(train, test, features):
     """The paper's SHAP step. It stops at the names line: the booster has no feature names."""
     preprocess = make_preprocess(features(train))
@@ -162,8 +172,13 @@ def main():
     risk = predict_risk(train, test, fixed_features)
     results["R2 + feature fixes"] = evaluate(test, risk)
 
+    threshold, high, medium = choose_cutoffs(train)
+    results["R3 + decision layer"] = evaluate(test, risk, threshold)
+
     print(pd.DataFrame(results).T.round(3).to_string())
     print("ROC-AUC gain of R2 over R1: %.4f (95 %% interval %.4f to %.4f)" % auc_gain(test, risk_paper, risk))
+    for name, tiers in [("Paper tiers", assign_tiers(risk)), ("Our tiers", assign_tiers(risk, high, medium))]:
+        print(name, pd.Series(tiers).value_counts().to_dict())
 
 
 if __name__ == "__main__":
