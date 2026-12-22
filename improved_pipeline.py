@@ -1,0 +1,110 @@
+"""The pipeline from James (2026) on real hospital data, with our fixes added one commit at a time.
+
+The model comes from paper_pipeline.py (CC BY 4.0, https://doi.org/10.3389/frai.2026.1947926), arranged
+as functions. Data: Diabetes 130-US Hospitals (Strack et al., 2014), UCI id 296, CC BY 4.0.
+
+Two choices are needed before the paper's code makes sense on this data: the row identifiers are not used
+as features, and stays that end in death or hospice are removed because they cannot lead to a readmission.
+
+Run: python improved_pipeline.py
+"""
+import io
+import os
+import urllib.request
+import zipfile
+
+import numpy as np
+import pandas as pd
+import shap
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from xgboost import XGBClassifier
+
+SEED = 42
+DATA_URL = "https://archive.ics.uci.edu/static/public/296/diabetes+130-us+hospitals+for+years+1999-2008.zip"
+EXPIRED_OR_HOSPICE = [11, 13, 14, 19, 20, 21]
+
+
+def load_data(path="diabetic_data.csv"):
+    if not os.path.exists(path):
+        with urllib.request.urlopen(DATA_URL) as r, zipfile.ZipFile(io.BytesIO(r.read())) as z:
+            with open(path, "wb") as f:
+                f.write(z.read("diabetic_data.csv"))
+    df = pd.read_csv(path, na_values="?", low_memory=False)
+    df["readmitted_30d"] = (df["readmitted"] == "<30").astype(int)
+    df = df[~df["discharge_disposition_id"].isin(EXPIRED_OR_HOSPICE)]
+    return df.drop(columns=["readmitted"]).reset_index(drop=True)
+
+
+def split_by_stay(df):
+    return train_test_split(df, test_size=0.25, random_state=SEED, stratify=df["readmitted_30d"])
+
+
+def paper_features(df):
+    return df.drop(columns=["readmitted_30d", "encounter_id", "patient_nbr"])
+
+
+def make_xgb():
+    return XGBClassifier(n_estimators=300, max_depth=4, learning_rate=0.05, subsample=0.9, colsample_bytree=0.9,
+                         reg_lambda=1.0, objective="binary:logistic", random_state=SEED, n_jobs=4)
+
+
+def make_preprocess(X):
+    numeric = X.select_dtypes(include=[np.number]).columns.tolist()
+    categorical = X.select_dtypes(exclude=[np.number]).columns.tolist()
+    return ColumnTransformer([
+        ("num", Pipeline([("imputer", SimpleImputer(strategy="median")),
+                          ("scaler", StandardScaler())]), numeric),
+        ("cat", Pipeline([("imputer", SimpleImputer(strategy="most_frequent")),
+                          ("encoder", OneHotEncoder(handle_unknown="ignore"))]), categorical),
+    ])
+
+
+def predict_risk(train, test, features):
+    """Fit the paper's calibrated model on train and return the predicted risk for test."""
+    X = features(train)
+    model = Pipeline([("preprocess", make_preprocess(X)),
+                      ("clf", CalibratedClassifierCV(make_xgb(), method="isotonic", cv=3))])
+    model.fit(X, train["readmitted_30d"].to_numpy())
+    return model.predict_proba(features(test))[:, 1]
+
+
+def assign_tiers(risk, high=0.70, medium=0.40):
+    return np.where(risk >= high, "High", np.where(risk >= medium, "Medium", "Low"))
+
+
+def explain(train, test, features):
+    """The paper's SHAP step. It stops at the names line: the booster has no feature names."""
+    preprocess = make_preprocess(features(train))
+    X_train = preprocess.fit_transform(features(train))
+    X_test = preprocess.transform(features(test))
+    xgb = make_xgb().fit(X_train, train["readmitted_30d"].to_numpy())
+    shap_values = shap.TreeExplainer(xgb).shap_values(X_test)
+    numeric = list(preprocess.transformers_[0][2])
+    names = numeric + list(xgb.get_booster().feature_names[len(numeric):] or [])
+    return pd.Series(np.abs(shap_values).mean(axis=0), index=names).sort_values(ascending=False)
+
+
+def evaluate(test, risk, threshold=0.5):
+    y, flag = test["readmitted_30d"].to_numpy(), (risk >= threshold).astype(int)
+    return {"ROC-AUC": roc_auc_score(y, risk), "PR-AUC": average_precision_score(y, risk), "Threshold": threshold,
+            "Recall": recall_score(y, flag), "Precision": precision_score(y, flag), "F1": f1_score(y, flag)}
+
+
+def main():
+    df = load_data()
+    results = {}
+
+    train, test = split_by_stay(df)
+    results["R0 paper code, random split"] = evaluate(test, predict_risk(train, test, paper_features))
+
+    print(pd.DataFrame(results).T.round(3).to_string())
+
+
+if __name__ == "__main__":
+    main()
