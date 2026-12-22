@@ -131,15 +131,19 @@ def choose_cutoffs(train):
     return float(threshold), float(high), float(medium)
 
 
+def to_dense(X):
+    return X.toarray() if hasattr(X, "toarray") else X
+
+
 def explain(train, test, features):
-    """The paper's SHAP step. It stops at the names line: the booster has no feature names."""
+    """Mean absolute SHAP value per feature. The matrix is dense, because XGBoost reads the empty cells
+    of a sparse matrix as missing, and the names come from the preprocessing step."""
     preprocess = make_preprocess(features(train))
-    X_train = preprocess.fit_transform(features(train))
-    X_test = preprocess.transform(features(test))
+    X_train = to_dense(preprocess.fit_transform(features(train)))
+    X_test = to_dense(preprocess.transform(features(test)))
     xgb = make_xgb().fit(X_train, train["readmitted_30d"].to_numpy())
     shap_values = shap.TreeExplainer(xgb).shap_values(X_test)
-    numeric = list(preprocess.transformers_[0][2])
-    names = numeric + list(xgb.get_booster().feature_names[len(numeric):] or [])
+    names = [name.split("__", 1)[1] for name in preprocess.get_feature_names_out()]
     return pd.Series(np.abs(shap_values).mean(axis=0), index=names).sort_values(ascending=False)
 
 
@@ -179,6 +183,8 @@ def main():
     print("ROC-AUC gain of R2 over R1: %.4f (95 %% interval %.4f to %.4f)" % auc_gain(test, risk_paper, risk))
     for name, tiers in [("Paper tiers", assign_tiers(risk)), ("Our tiers", assign_tiers(risk, high, medium))]:
         print(name, pd.Series(tiers).value_counts().to_dict())
+    sample = test.iloc[np.random.default_rng(SEED).choice(len(test), 3000, replace=False)]
+    print(explain(train, sample, fixed_features).head(5).round(2).to_string())
 
 
 if __name__ == "__main__":
