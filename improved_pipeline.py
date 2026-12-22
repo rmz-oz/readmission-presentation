@@ -28,6 +28,7 @@ from xgboost import XGBClassifier
 SEED = 42
 DATA_URL = "https://archive.ics.uci.edu/static/public/296/diabetes+130-us+hospitals+for+years+1999-2008.zip"
 EXPIRED_OR_HOSPICE = [11, 13, 14, 19, 20, 21]
+ID_CODES = ["admission_type_id", "discharge_disposition_id", "admission_source_id"]
 
 
 def load_data(path="diabetic_data.csv"):
@@ -54,6 +55,41 @@ def split_by_patient(df, test_size=0.25, seed=SEED):
 
 def paper_features(df):
     return df.drop(columns=["readmitted_30d", "encounter_id", "patient_nbr"])
+
+
+def icd9_chapter(code):
+    """Group about 700 raw ICD-9 codes into the chapters used by Strack et al. (2014)."""
+    if pd.isna(code):
+        return np.nan
+    if str(code).startswith(("V", "E")):
+        return "external_or_supplementary"
+    v = int(float(code))
+    if 390 <= v <= 459 or v == 785:
+        return "circulatory"
+    if 460 <= v <= 519 or v == 786:
+        return "respiratory"
+    if 520 <= v <= 579 or v == 787:
+        return "digestive"
+    if v == 250:
+        return "diabetes"
+    if 800 <= v <= 999:
+        return "injury"
+    if 710 <= v <= 739:
+        return "musculoskeletal"
+    if 580 <= v <= 629 or v == 788:
+        return "genitourinary"
+    if 140 <= v <= 239:
+        return "neoplasms"
+    return "other"
+
+
+def fixed_features(df):
+    X = paper_features(df)
+    for c in ID_CODES:  # labels such as "22 = rehabilitation", not quantities
+        X[c] = X[c].astype(str)
+    for c in ["diag_1", "diag_2", "diag_3"]:
+        X[c] = X[c].map(icd9_chapter)
+    return X
 
 
 def make_xgb():
@@ -103,6 +139,15 @@ def evaluate(test, risk, threshold=0.5):
             "Recall": recall_score(y, flag), "Precision": precision_score(y, flag), "F1": f1_score(y, flag)}
 
 
+def auc_gain(test, risk_before, risk_after, n=1000):
+    """Paired bootstrap on the same test stays: mean ROC-AUC gain and its 95 % interval."""
+    y, rng, gains = test["readmitted_30d"].to_numpy(), np.random.default_rng(SEED), []
+    for _ in range(n):
+        i = rng.integers(0, len(y), len(y))
+        gains.append(roc_auc_score(y[i], risk_after[i]) - roc_auc_score(y[i], risk_before[i]))
+    return np.mean(gains), *np.percentile(gains, [2.5, 97.5])
+
+
 def main():
     df = load_data()
     results = {}
@@ -114,7 +159,11 @@ def main():
     risk_paper = predict_risk(train, test, paper_features)
     results["R1 paper code, patient split"] = evaluate(test, risk_paper)
 
+    risk = predict_risk(train, test, fixed_features)
+    results["R2 + feature fixes"] = evaluate(test, risk)
+
     print(pd.DataFrame(results).T.round(3).to_string())
+    print("ROC-AUC gain of R2 over R1: %.4f (95 %% interval %.4f to %.4f)" % auc_gain(test, risk_paper, risk))
 
 
 if __name__ == "__main__":
